@@ -2,9 +2,15 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it, expect } from 'vitest';
+import { build } from '../build.js';
 import { parse } from '../parse.js';
+import type { ParseOptions } from '../types.js';
 
 const fixturesDir = dirname(fileURLToPath(import.meta.url));
+
+function strict(xml: string, options: ParseOptions = {}): Record<string, unknown> {
+  return parse(xml, { ...options, strict: true });
+}
 
 describe('parse', () => {
   describe('basic parsing', () => {
@@ -316,6 +322,12 @@ describe('parse', () => {
       expect(parse(xml)).toEqual({ root: 'value' });
     });
 
+    it('ignores delimiters inside DOCTYPE literals, comments and processing instructions', () => {
+      for (const subset of ['<!ENTITY bracket "[">', "<!ENTITY bracket ']>'>", '<!-- [ -->', '<?pi [?>']) {
+        expect(parse(`<!DOCTYPE a [${subset}]><a/>`, { strict: true })).toEqual({ a: '' });
+      }
+    });
+
     it('skips DOCTYPE with SYSTEM identifier', () => {
       const xml = '<!DOCTYPE root SYSTEM "root.dtd"><root>hello</root>';
       expect(parse(xml)).toEqual({ root: 'hello' });
@@ -508,6 +520,11 @@ describe('parse', () => {
       expect(performance.now() - start).toBeLessThan(1000);
     });
 
+    it('keeps long digit sequences with a nonnumeric suffix as text', () => {
+      const text = '1'.repeat(50000) + 'x';
+      expect(parse(`<a>${text}</a>`)).toEqual({ a: text });
+    });
+
     it('parses long text interrupted by many comments in linear time', () => {
       const start = performance.now();
       const result = parse(`<a>${'&amp;'.repeat(100_000)}${'<!---->'.repeat(20_000)}</a>`);
@@ -559,6 +576,139 @@ describe('parse', () => {
     it('skips an unquoted value and keeps scanning', () => {
       const result = parse('<a b=x"y" c="1"/>');
       expect(result).toEqual({ a: { '@_c': '1' } });
+    });
+  });
+
+  describe('CDATA is literal', () => {
+    it('does not decode entity references inside CDATA', () => {
+      expect(parse('<a><![CDATA[&lt;]]></a>')).toEqual({ a: '&lt;' });
+      expect(parse('<a><![CDATA[&amp;&#65;&#x41;]]></a>')).toEqual({ a: '&amp;&#65;&#x41;' });
+    });
+
+    it('still decodes the ordinary text around a CDATA section', () => {
+      expect(parse('<a>&lt;<![CDATA[&lt;]]>&gt;</a>')).toEqual({ a: '<&lt;>' });
+    });
+
+    it('trims CDATA at markup boundaries but keeps spaces before ordinary text', () => {
+      for (const suffix of ['<!-- c -->y', '<![CDATA[y]]>', '  <!-- c -->y']) {
+        const xml = `<a><![CDATA[x ]]>${suffix}</a>`;
+        expect(parse(xml)).toEqual({ a: 'xy' });
+        expect(parse(xml, { trimValues: false })).toEqual({ a: suffix.startsWith(' ') ? 'x   y' : 'x y' });
+      }
+      expect(parse('<a><![CDATA[x ]]>&amp;</a>')).toEqual({ a: 'x &' });
+    });
+
+    it('keeps whitespace handling around CDATA unchanged', () => {
+      expect(parse('<a> x <![CDATA[y]]> z </a>')).toEqual({ a: 'xy z' });
+      expect(parse('<a><![CDATA[ y ]]></a>')).toEqual({ a: 'y' });
+      expect(parse('<a><![CDATA[ y ]]></a>', { trimValues: false })).toEqual({ a: ' y ' });
+    });
+
+    it('round-trips text that looks like an entity', () => {
+      const parsed = parse('<a><![CDATA[&lt;b&gt;]]></a>');
+      expect(parse(build(parsed))).toEqual(parsed);
+    });
+  });
+
+  describe('numeric coercion', () => {
+    it('keeps integers outside the safe range as strings', () => {
+      expect(parse('<a><id>9007199254740993</id><id>9007199254740992</id></a>')).toEqual({
+        a: { id: ['9007199254740993', '9007199254740992'] },
+      });
+      expect(parse('<a>-9007199254740993</a>')).toEqual({ a: '-9007199254740993' });
+      expect(parse('<a>0x20000000000001</a>')).toEqual({ a: '0x20000000000001' });
+    });
+
+    it('still coerces safe integers, decimals, exponents and hex', () => {
+      expect(parse('<a>9007199254740991</a>')).toEqual({ a: 9007199254740991 });
+      expect(parse('<a>-42</a>')).toEqual({ a: -42 });
+      expect(parse('<a>50.0</a>')).toEqual({ a: 50 });
+      expect(parse('<a>.5</a>')).toEqual({ a: 0.5 });
+      expect(parse('<a>1e3</a>')).toEqual({ a: 1000 });
+      expect(parse('<a>0x1A</a>')).toEqual({ a: 26 });
+      expect(parse('<a>007</a>')).toEqual({ a: 7 });
+    });
+
+    it('does not treat binary, octal or whitespace-only text as numbers', () => {
+      expect(parse('<a>0b101</a>')).toEqual({ a: '0b101' });
+      expect(parse('<a>0o17</a>')).toEqual({ a: '0o17' });
+      expect(parse('<a>  </a>', { trimValues: false })).toEqual({ a: '  ' });
+      expect(parse('<a>Infinity</a>')).toEqual({ a: 'Infinity' });
+    });
+  });
+
+  describe('strict mode well-formedness', () => {
+    it.each([
+      ['<a><!-- never closed</a>', 'Unterminated comment'],
+      ['<a><?pi never closed</a>', 'Unterminated processing instruction'],
+      ['<a><![CDATA[never closed</a>', 'Unterminated CDATA section'],
+      ['<a>text</a', 'Unterminated closing tag'],
+      ['<a>ok</a><b attr="1"', 'Unterminated opening tag'],
+      ['<!DOCTYPE a [ <!ELEMENT a ANY>', 'Unterminated DOCTYPE'],
+    ])('throws on a truncated construct: %s', (xml, message) => {
+      expect(() => strict(xml)).toThrow(message);
+      expect(() => parse(xml)).not.toThrow();
+    });
+
+    it('does not return a partial result when the document is cut off after a complete element', () => {
+      expect(() => strict('<a>ok</a><!-- trailing')).toThrow('Unterminated comment');
+    });
+
+    it('throws on more than one root element', () => {
+      expect(() => strict('<a/><b/>')).toThrow('Multiple root elements');
+      expect(() => strict('<a>1</a><a>2</a>')).toThrow('Multiple root elements');
+    });
+
+    it('throws on text or CDATA outside the root element', () => {
+      expect(() => strict('junk<a/>')).toThrow('Text is not allowed outside the root element');
+      expect(() => strict('<a/>junk')).toThrow('Text is not allowed outside the root element');
+      expect(() => strict('<a/><![CDATA[x]]>')).toThrow('CDATA is not allowed outside the root element');
+    });
+
+    it('throws when there is no root element', () => {
+      expect(() => strict('')).toThrow('No root element found');
+      expect(() => strict('<?xml version="1.0"?>\n<!-- nothing -->')).toThrow('No root element found');
+    });
+
+    it('allows a declaration, comments, a DOCTYPE and whitespace around the root', () => {
+      const xml = '﻿<?xml version="1.0"?>\n<!DOCTYPE a>\n<!-- c -->\n<a x="1">t</a>\n<!-- c -->\n';
+      expect(strict(xml)).toEqual({ a: { '@_x': '1', '#text': 't' } });
+    });
+
+    it('throws on invalid tag names', () => {
+      expect(() => strict('<1a/>')).toThrow('Invalid tag name: "1a"');
+      expect(() => strict('< a/>')).toThrow('Invalid tag name: ""');
+      expect(() => strict('<a><b$>x</b$></a>')).toThrow('Invalid tag name: "b$"');
+    });
+
+    it('compares the closing tag with the name as written, before prefix removal', () => {
+      expect(() => strict('<a:x>1</b:x>', { removeNSPrefix: true })).toThrow('Mismatched closing tag: expected </a:x> but found </b:x>');
+      expect(() => strict('<x>1</b:x>', { removeNSPrefix: true })).toThrow('Mismatched closing tag: expected </x> but found </b:x>');
+      expect(strict('<a:x>1</a:x >', { removeNSPrefix: true })).toEqual({ x: 1 });
+    });
+
+    it.each([
+      ['<a x="1" x="2"/>', 'Duplicate attribute: "x"'],
+      ['<a x/>', 'Malformed attribute: "x" has no value'],
+      ['<a x=1/>', 'Malformed attribute: the value of "x" is not quoted'],
+      ['<a x="1"y="2"/>', 'Malformed attribute: whitespace is required between attributes'],
+      ['<a ="1"/>', 'Malformed attribute: "=" without an attribute name'],
+      ['<a 1x="1"/>', 'Invalid attribute name: "1x"'],
+      ['<a x="<"/>', 'Malformed attribute: the value of "x" contains "<"'],
+    ])('throws on a malformed attribute: %s', (xml, message) => {
+      expect(() => strict(xml)).toThrow(message);
+      expect(() => strict(xml, { ignoreAttributes: true })).toThrow(message);
+      expect(() => parse(xml)).not.toThrow();
+    });
+
+    it('accepts well-formed attributes', () => {
+      expect(strict(`<a x = "1"\n\ty='2' xml:lang="en" />`)).toEqual({ a: { '@_x': '1', '@_y': '2', '@_xml:lang': 'en' } });
+      expect(strict('<a x="1"/>', { ignoreAttributes: true })).toEqual({ a: '' });
+    });
+
+    it('parses the SOAP fixture in strict mode', () => {
+      const soapResponse = readFileSync(join(fixturesDir, 'anonymous-apex-soap-response.xml'), 'utf8');
+      expect(strict(soapResponse, { removeNSPrefix: true })).toEqual(parse(soapResponse, { removeNSPrefix: true }));
     });
   });
 });
