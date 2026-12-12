@@ -1,3 +1,4 @@
+import { isValidName } from './names.js';
 import type { ParseOptions } from './types.js';
 
 const ENTITY_MAP: Record<string, string> = {
@@ -28,16 +29,26 @@ function removeNS(name: string): string {
   return idx >= 0 ? name.slice(idx + 1) : name;
 }
 
+// Decimal with an optional sign, fraction and exponent, or `0x` hexadecimal. `Number()` alone also
+// accepts binary (`0b101`), octal (`0o17`) and whitespace-only strings, none of which are numbers
+// in an XML document.
+const DECIMAL_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
+const INTEGER_RE = /^[+-]?\d+$/;
+const HEX_RE = /^0x[0-9a-f]+$/i;
+
 function parseValue(val: string, coerce: boolean): string | number | boolean {
   if (!coerce) return val;
   if (val === 'true') return true;
   if (val === 'false') return false;
-  // Only coerce if it looks like a number and isn't empty
-  if (val !== '' && val !== ' ') {
-    const n = Number(val);
-    if (!isNaN(n) && isFinite(n)) return n;
-  }
-  return val;
+  const trimmed = val.trim();
+  const isHex = HEX_RE.test(trimmed);
+  if (!isHex && !DECIMAL_RE.test(trimmed)) return val;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n)) return val;
+  // An integer past 2^53 no longer has a number of its own: 9007199254740993 and 9007199254740992
+  // are the same double. Keep it as a string rather than silently merging distinct identifiers.
+  if ((isHex || INTEGER_RE.test(trimmed)) && !Number.isSafeInteger(n)) return val;
+  return n;
 }
 
 // Define the key as an own data property. A plain `obj[key] = value` would run the inherited
@@ -63,11 +74,14 @@ function addChild(parent: Record<string, unknown>, key: string, value: unknown):
 }
 
 interface StackEntry {
+  /** The key the element is stored under: the name with its namespace prefix removed if asked. */
   tagName: string;
+  /** The name exactly as written in the opening tag, which the closing tag has to repeat. */
+  rawTagName: string;
   children: Record<string, unknown>;
   /** Text already trimmed and entity-decoded. */
   textContent: string;
-  /** Raw text (and CDATA) seen since the last flush, not yet trimmed or decoded. */
+  /** Raw text seen since the last flush, not yet trimmed or decoded. */
   pendingText: string;
 }
 
@@ -85,19 +99,34 @@ export function parse(xml: string, options?: ParseOptions): Record<string, unkno
   let i = 0;
 
   const root: Record<string, unknown> = {};
-  const stack: StackEntry[] = [{ tagName: '', children: root, textContent: '', pendingText: '' }];
+  const stack: StackEntry[] = [{ tagName: '', rawTagName: '', children: root, textContent: '', pendingText: '' }];
+  // Strict mode only: whether the document element has been opened yet
+  let rootSeen = false;
 
   function current(): StackEntry {
     return stack[stack.length - 1]!;
   }
+
+  // Each markup token flushes the previous run, so only one CDATA prefix can be pending.
+  let pendingCdata = '';
 
   // Move the raw text seen since the last flush into `textContent`, trimmed and decoded. Only the
   // new text is processed, so the cost stays linear however many comments, processing
   // instructions or child tags interrupt a long run of text.
   function flushText(entry: StackEntry): void {
     let text = entry.pendingText;
+    if (pendingCdata) {
+      // CDATA and the ordinary text after it share a trimming boundary. Only the latter
+      // goes through entity decoding.
+      if (trimValues && !text.trim()) pendingCdata = pendingCdata.trimEnd();
+      entry.textContent += pendingCdata;
+      pendingCdata = '';
+    }
     if (!text) return;
     entry.pendingText = '';
+    if (strict && stack.length === 1 && text.trim() !== '') {
+      throw new Error('Text is not allowed outside the root element');
+    }
     if (trimValues) text = entry.textContent === '' ? text.trim() : text.trimEnd();
     if (processEnt) text = decodeEntities(text);
     // Text will be set as the value when the tag closes, unless there are also child elements
@@ -112,7 +141,10 @@ export function parse(xml: string, options?: ParseOptions): Record<string, unkno
       if (xml.startsWith('<!--', i)) {
         // Comment — skip to -->
         const end = xml.indexOf('-->', i + 4);
-        if (end === -1) break;
+        if (end === -1) {
+          if (strict) throw new Error('Unterminated comment');
+          break;
+        }
         i = end + 3;
         continue;
       }
@@ -120,7 +152,10 @@ export function parse(xml: string, options?: ParseOptions): Record<string, unkno
       if (xml.startsWith('<?', i)) {
         // Processing instruction — skip to ?>
         const end = xml.indexOf('?>', i + 2);
-        if (end === -1) break;
+        if (end === -1) {
+          if (strict) throw new Error('Unterminated processing instruction');
+          break;
+        }
         i = end + 2;
         continue;
       }
@@ -130,7 +165,14 @@ export function parse(xml: string, options?: ParseOptions): Record<string, unkno
         let j = i + 9;
         let bracketDepth = 0;
         while (j < len) {
-          if (xml[j] === '[') {
+          const ch = xml[j]!;
+          if (ch === '"' || ch === "'" || xml.startsWith('<!--', j) || xml.startsWith('<?', j)) {
+            const terminator = ch === '<' ? (xml[j + 1] === '!' ? '-->' : '?>') : ch;
+            const end = xml.indexOf(terminator, j + 1);
+            j = end === -1 ? len : end + terminator.length;
+            continue;
+          }
+          if (ch === '[') {
             bracketDepth++;
           } else if (xml[j] === ']') {
             bracketDepth--;
@@ -139,6 +181,7 @@ export function parse(xml: string, options?: ParseOptions): Record<string, unkno
           }
           j++;
         }
+        if (strict && j >= len) throw new Error('Unterminated DOCTYPE');
         i = j + 1;
         continue;
       }
@@ -146,9 +189,16 @@ export function parse(xml: string, options?: ParseOptions): Record<string, unkno
       if (xml.startsWith('<![CDATA[', i)) {
         // CDATA section
         const end = xml.indexOf(']]>', i + 9);
-        if (end === -1) break;
-        const cdataText = xml.slice(i + 9, end);
-        current().pendingText += cdataText;
+        if (end === -1) {
+          if (strict) throw new Error('Unterminated CDATA section');
+          break;
+        }
+        if (strict && stack.length === 1) {
+          throw new Error('CDATA is not allowed outside the root element');
+        }
+        // CDATA is literal: `&lt;` inside it is those four characters, not `<`. The text before it
+        // was flushed above. Keep the literal prefix separate until the next flush.
+        pendingCdata = xml.slice(i + 9, end);
         i = end + 3;
         continue;
       }
@@ -156,7 +206,10 @@ export function parse(xml: string, options?: ParseOptions): Record<string, unkno
       if (xml.startsWith('</', i)) {
         // Closing tag
         const end = xml.indexOf('>', i + 2);
-        if (end === -1) break;
+        if (end === -1) {
+          if (strict) throw new Error('Unterminated closing tag');
+          break;
+        }
 
         // Guard against extra closing tags that would pop the root sentinel
         if (stack.length <= 1) {
@@ -170,11 +223,15 @@ export function parse(xml: string, options?: ParseOptions): Record<string, unkno
         }
 
         if (strict) {
-          let closingName = xml.slice(i + 2, end).trim();
-          if (rmNSPrefix) closingName = removeNS(closingName);
-          const expectedName = stack[stack.length - 1]!.tagName;
-          if (closingName !== expectedName) {
-            throw new Error(`Mismatched closing tag: expected </${expectedName}> but found </${closingName}>`);
+          // Compared as written, before any prefix is removed: with removeNSPrefix, `<a:x>` and
+          // `</b:x>` share a key but are not the same element.
+          const closingName = xml.slice(i + 2, end).trimEnd();
+          const open = stack[stack.length - 1]!;
+          if (closingName !== open.rawTagName) {
+            const sameKey = rmNSPrefix && removeNS(closingName) === open.tagName;
+            const expected = sameKey || !rmNSPrefix ? open.rawTagName : open.tagName;
+            const found = sameKey || !rmNSPrefix ? closingName : removeNS(closingName);
+            throw new Error(`Mismatched closing tag: expected </${expected}> but found </${found}>`);
           }
         }
 
@@ -204,7 +261,10 @@ export function parse(xml: string, options?: ParseOptions): Record<string, unkno
 
       // Opening tag
       const tagEnd = findTagEnd(xml, i + 1);
-      if (tagEnd === -1) break;
+      if (tagEnd === -1) {
+        if (strict) throw new Error('Unterminated opening tag');
+        break;
+      }
 
       const selfClosing = xml[tagEnd - 1] === '/';
       const tagContent = xml.slice(i + 1, selfClosing ? tagEnd - 1 : tagEnd);
@@ -223,10 +283,21 @@ export function parse(xml: string, options?: ParseOptions): Record<string, unkno
 
       const tagName = rmNSPrefix ? removeNS(rawTagName) : rawTagName;
 
+      if (strict) {
+        if (!isValidName(rawTagName)) {
+          throw new Error(`Invalid tag name: ${JSON.stringify(rawTagName)}`);
+        }
+        if (stack.length === 1) {
+          if (rootSeen) throw new Error(`Multiple root elements: unexpected <${rawTagName}> after the root element closed`);
+          rootSeen = true;
+        }
+      }
+
       // Parse attributes
       const attrs: Record<string, unknown> = {};
-      if (!ignoreAttributes && attrString) {
-        parseAttributes(attrString, attrs, attrPrefix, rmNSPrefix, processEnt);
+      // Strict mode checks the attributes even when they are being ignored
+      if (attrString && (strict || !ignoreAttributes)) {
+        parseAttributes(attrString, ignoreAttributes ? null : attrs, attrPrefix, rmNSPrefix, processEnt, strict);
       }
 
       if (selfClosing) {
@@ -238,7 +309,7 @@ export function parse(xml: string, options?: ParseOptions): Record<string, unkno
         if (stack.length > maxDepth) {
           throw new Error(`Maximum nesting depth of ${maxDepth} exceeded`);
         }
-        stack.push({ tagName, children: attrs, textContent: '', pendingText: '' });
+        stack.push({ tagName, rawTagName, children: attrs, textContent: '', pendingText: '' });
       }
 
       i = tagEnd + 1;
@@ -256,6 +327,11 @@ export function parse(xml: string, options?: ParseOptions): Record<string, unkno
     }
   }
 
+  if (strict) {
+    // Text after the last tag is never followed by a `<`, so it has not been checked yet
+    flushText(current());
+  }
+
   if (strict && stack.length > 1) {
     const unclosed = stack
       .slice(1)
@@ -266,6 +342,10 @@ export function parse(xml: string, options?: ParseOptions): Record<string, unkno
       .reverse()
       .join(', ');
     throw new Error(`Unclosed tag(s): ${unclosed}`);
+  }
+
+  if (strict && !rootSeen) {
+    throw new Error('No root element found');
   }
 
   return root;
@@ -296,33 +376,68 @@ function isSpace(ch: string): boolean {
 // /([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g, which retried from every offset inside a long run of
 // name characters with no `=` and so took quadratic time. When a name has no valid `= "value"`
 // after it, every suffix of that name fails identically, so the scan resumes after the name.
-function parseAttributes(str: string, attrs: Record<string, unknown>, prefix: string, rmNS: boolean, processEnt: boolean): void {
+//
+// Anything that is not such a pair is skipped, or in strict mode rejected, along with invalid and
+// repeated names. `attrs` is null when attributes are only being checked, not collected.
+function parseAttributes(
+  str: string,
+  attrs: Record<string, unknown> | null,
+  prefix: string,
+  rmNS: boolean,
+  processEnt: boolean,
+  strict: boolean,
+): void {
   const len = str.length;
+  const seen = strict ? new Set<string>() : null;
   let i = 0;
   while (i < len) {
     const ch = str[i]!;
-    if (ch === '=' || isSpace(ch)) {
+    if (isSpace(ch)) {
       i++;
       continue;
+    }
+    if (ch === '=') {
+      if (strict) throw new Error('Malformed attribute: "=" without an attribute name');
+      i++;
+      continue;
+    }
+    if (strict && i > 0 && !isSpace(str[i - 1]!)) {
+      throw new Error('Malformed attribute: whitespace is required between attributes');
     }
 
     const nameStart = i;
     while (i < len && str[i] !== '=' && !isSpace(str[i]!)) i++;
     const nameEnd = i;
+    const rawName = str.slice(nameStart, nameEnd);
 
     let j = nameEnd;
     while (j < len && isSpace(str[j]!)) j++;
-    if (str[j] !== '=') continue;
+    if (str[j] !== '=') {
+      if (strict) throw new Error(`Malformed attribute: ${JSON.stringify(rawName)} has no value`);
+      continue;
+    }
     j++;
     while (j < len && isSpace(str[j]!)) j++;
     const quote = str[j];
-    if (quote !== '"' && quote !== "'") continue;
+    if (quote !== '"' && quote !== "'") {
+      if (strict) throw new Error(`Malformed attribute: the value of ${JSON.stringify(rawName)} is not quoted`);
+      continue;
+    }
     const close = str.indexOf(quote, j + 1);
-    if (close === -1) continue;
+    if (close === -1) {
+      if (strict) throw new Error(`Malformed attribute: the value of ${JSON.stringify(rawName)} is not terminated`);
+      continue;
+    }
 
-    const rawName = str.slice(nameStart, nameEnd);
     let value = str.slice(j + 1, close);
     i = close + 1;
+    if (seen) {
+      if (!isValidName(rawName)) throw new Error(`Invalid attribute name: ${JSON.stringify(rawName)}`);
+      if (seen.has(rawName)) throw new Error(`Duplicate attribute: ${JSON.stringify(rawName)}`);
+      if (value.includes('<')) throw new Error(`Malformed attribute: the value of ${JSON.stringify(rawName)} contains "<"`);
+      seen.add(rawName);
+    }
+    if (!attrs) continue;
     // When stripping namespace prefixes, drop xmlns and xmlns:* declarations entirely
     if (rmNS && (rawName === 'xmlns' || rawName.startsWith('xmlns:'))) continue;
     const name = rmNS ? removeNS(rawName) : rawName;

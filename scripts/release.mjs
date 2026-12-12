@@ -18,6 +18,7 @@
  *   npm run release -- --yes       skip the confirmation prompt
  */
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
@@ -30,6 +31,9 @@ const BUMPS = new Set(['major', 'minor', 'patch']);
 const VERSION_PATTERN = /^\d+\.\d+\.\d+$/;
 const RUN_POLL_ATTEMPTS = 20;
 const RUN_POLL_INTERVAL = 1500;
+// How many recent runs to search for ours. Only other releases dispatched in the same few seconds
+// can sit above it, so this is generous.
+const RUN_LIST_LIMIT = 20;
 
 const rootDir = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -58,6 +62,15 @@ function assertReleasable() {
     fail('The working tree has uncommitted changes. CI releases the pushed branch, not your tree, so commit or stash them first.');
   }
 
+  return assertInSync();
+}
+
+/**
+ * Fetches the release branch and returns its commit, failing unless the local branch is on it.
+ * The version and changelog shown in the plan were read from the local tree, so they describe
+ * that commit and no other.
+ */
+function assertInSync() {
   run('git', ['fetch', 'origin', RELEASE_BRANCH, '--quiet']);
   const local = run('git', ['rev-parse', 'HEAD']);
   const remote = run('git', ['rev-parse', `origin/${RELEASE_BRANCH}`]);
@@ -66,12 +79,21 @@ function assertReleasable() {
       `Local ${RELEASE_BRANCH} (${local.slice(0, 7)}) does not match origin/${RELEASE_BRANCH} (${remote.slice(0, 7)}). Push or pull first.`,
     );
   }
+  return local;
 }
 
-/** The most recent run id for the workflow, or null when it has never run */
-function latestRunId() {
-  const runs = JSON.parse(run('gh', ['run', 'list', '--workflow', WORKFLOW, '--limit', '1', '--json', 'databaseId']));
-  return runs[0]?.databaseId ?? null;
+/**
+ * The id of the run whose name carries `correlationId`, or null when it is not listed yet.
+ *
+ * Matching on the id rather than taking "the newest run that was not there before" matters when
+ * someone else dispatches a release at the same moment: the newest run could be theirs, and this
+ * would then report their result as ours.
+ */
+function findRunId(correlationId) {
+  const runs = JSON.parse(
+    run('gh', ['run', 'list', '--workflow', WORKFLOW, '--limit', String(RUN_LIST_LIMIT), '--json', 'databaseId,displayTitle']),
+  );
+  return runs.find(candidate => candidate.displayTitle.includes(correlationId))?.databaseId ?? null;
 }
 
 const args = process.argv.slice(2);
@@ -115,6 +137,7 @@ if (dryRun) {
   process.exit(0);
 }
 
+// Checked before the prompt so an obviously unreleasable tree fails without asking first
 assertReleasable();
 
 if (!skipConfirmation) {
@@ -130,17 +153,31 @@ if (!skipConfirmation) {
   }
 }
 
-const before = latestRunId();
-run('gh', ['workflow', 'run', WORKFLOW, '--ref', RELEASE_BRANCH, '-f', `version=${version}`]);
-console.log('\n  Dispatched. Waiting for the run to appear...');
+// Checked again after the prompt, which can sit open for any length of time. The commit is then
+// handed to the workflow, which refuses to run if the branch has moved past it by the time it
+// starts - the dispatch itself can only name the branch, not a commit.
+const sha = assertInSync();
+const correlationId = randomUUID();
+
+run('gh', [
+  'workflow',
+  'run',
+  WORKFLOW,
+  '--ref',
+  RELEASE_BRANCH,
+  '-f',
+  `version=${version}`,
+  '-f',
+  `sha=${sha}`,
+  '-f',
+  `correlation-id=${correlationId}`,
+]);
+console.log(`\n  Dispatched ${sha.slice(0, 7)}. Waiting for the run to appear...`);
 
 let runId = null;
 for (let attempt = 0; attempt < RUN_POLL_ATTEMPTS && runId === null; attempt++) {
   await new Promise(resolve => setTimeout(resolve, RUN_POLL_INTERVAL));
-  const latest = latestRunId();
-  if (latest !== null && latest !== before) {
-    runId = latest;
-  }
+  runId = findRunId(correlationId);
 }
 
 if (runId === null) {
