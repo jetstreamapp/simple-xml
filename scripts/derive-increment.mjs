@@ -4,8 +4,9 @@
  * CHANGELOG.md, so the version follows the changes that were written down rather than
  * whoever starts the release picking a bump by hand.
  *
- * This file is shared verbatim with jetstreamapp/sf-formula-parser and
- * jetstreamapp/soql-parser-js - keep the copies in sync when changing the rules.
+ * This file is shared verbatim by jetstreamapp/sf-formula-parser, jetstreamapp/soql-parser-js,
+ * jetstreamapp/simple-excel and jetstreamapp/simple-xml - keep every copy in sync when changing
+ * the rules.
  *
  * The vocabulary is Keep a Changelog's, plus `Breaking Changes` for majors:
  *

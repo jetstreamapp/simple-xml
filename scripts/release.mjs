@@ -7,8 +7,8 @@
  * itself still runs on CI, which is where the npm publish credentials and provenance (OIDC)
  * live - this only replaces clicking "Run workflow" in the GitHub UI.
  *
- * This file is shared verbatim with jetstreamapp/sf-formula-parser and
- * jetstreamapp/soql-parser-js - keep the copies in sync when changing it.
+ * This file is shared verbatim by jetstreamapp/sf-formula-parser, jetstreamapp/soql-parser-js,
+ * jetstreamapp/simple-excel and jetstreamapp/simple-xml - keep every copy in sync when changing it.
  *
  * Usage:
  *   npm run release                derive the version from the changelog
@@ -25,7 +25,8 @@ import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { deriveIncrement, nextVersion, readChangelog, readUnreleasedSection } from './derive-increment.mjs';
 
-const RELEASE_BRANCH = process.env.RELEASE_BRANCH ?? 'main';
+// The release workflow only runs on this branch, so it is not configurable here either.
+const RELEASE_BRANCH = 'main';
 const WORKFLOW = 'release.yml';
 const BUMPS = new Set(['major', 'minor', 'patch']);
 const VERSION_PATTERN = /^\d+\.\d+\.\d+$/;

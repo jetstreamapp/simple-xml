@@ -86,9 +86,9 @@ bump keyword or an `x.y.z` version, and only if the branch is still at the verif
 Release commits pass `--no-verify`: they are machine generated from already checked files, and a
 hook failing mid-release would abort after the npm publish.
 
-`scripts/derive-increment.mjs`, `scripts/release.mjs` and the `.github/workflows/release.yml` and
-`changelog.yml` workflows are shared verbatim with
-[sf-formula-parser](https://github.com/jetstreamapp/sf-formula-parser) and
-[soql-parser-js](https://github.com/jetstreamapp/soql-parser-js) — keep the copies in sync when
-changing them. `.githooks/pre-commit` and `.oxfmtrc.json` are shared the same way, with
-[simple-excel](https://github.com/jetstreamapp/simple-excel) as well.
+`scripts/derive-increment.mjs`, `scripts/release.mjs`, `.githooks/pre-commit` and the
+`.github/workflows/release.yml` and `changelog.yml` workflows are shared verbatim with
+[sf-formula-parser](https://github.com/jetstreamapp/sf-formula-parser),
+[soql-parser-js](https://github.com/jetstreamapp/soql-parser-js) and
+[simple-excel](https://github.com/jetstreamapp/simple-excel) — keep every copy in sync when
+changing them. `.oxfmtrc.json` is shared the same way.

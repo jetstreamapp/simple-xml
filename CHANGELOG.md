@@ -55,6 +55,12 @@ All notable changes to this project will be documented in this file.
   changelog section**, so an entry that shows a heading in an example cannot change the bump. An
   unclosed fence or comment is an error
 
+### Changed
+
+- **`npm run release` always releases from `main`.** The `RELEASE_BRANCH` environment override is
+  gone, since the release workflow only runs on `main` anyway
+- The `pre-commit` hook cleans up its snapshot directory when `TMPDIR` is a relative path
+
 ## [1.2.1] - 2026-10-31
 
 ### Fixed
